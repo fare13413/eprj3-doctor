@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+build/
+dist/
+
+# 测试产物
+.pytest_cache/
+.coverage
+htmlcov/
+
+# 工程文件里的临时/派生内容（夹具本体要提交，派生物不提交）
+*.log
+*.tmp
+out/
+.easyeda/
+
+# 编辑器
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
