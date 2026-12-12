@@ -110,6 +110,11 @@ class BoardSnapshot:
     poured_keys: frozenset[tuple[str, int]]
     copper_layers: int
     outline_bbox: tuple[float, float, float, float] | None
+    # 数据完备性：工程文件直读时，焊盘与丝印排版拿不到，必须显式声明，
+    # 否则依赖它们的检查会「什么都没查到」而被当成通过。
+    has_pour_data: bool = True
+    has_pad_geometry: bool = True
+    has_silk_geometry: bool = True
 
     @property
     def designators(self) -> frozenset[str]:

@@ -15,7 +15,7 @@ from typing import Callable
 
 from .model import Bom, BoardSnapshot
 
-__all__ = ["Context", "Finding", "CHECKS", "run_checks", "exit_code_for"]
+__all__ = ["Context", "Finding", "Skip", "CHECKS", "SPECS", "run_checks", "exit_code_for"]
 
 
 @dataclass(frozen=True)
@@ -25,6 +25,19 @@ class Finding:
     title: str
     detail: str
     evidence: dict = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class Skip:
+    """一项检查因为「缺数据」没跑。
+
+    必须显式报出来：缺数据时如果静默返回空结果，读的人会当成「这一项通过了」，
+    那比不检查更危险。
+    """
+
+    rule_id: str
+    title: str
+    reason: str
 
 
 @dataclass
@@ -259,16 +272,76 @@ CHECKS: tuple[Callable[[Context], list[Finding]], ...] = (
     check_gerber_package,
 )
 
+
+# ------------------------------------------------------------------ 数据前置条件
+#
+# 每项检查都会先问一句「我需要的输入在不在」。缺就报「跳过 + 原因」，
+# 绝不静默返回空结果——空结果会被读成「这项通过了」。
+
+
+def _need_pour(ctx: Context) -> str | None:
+    if ctx.board is None:
+        return "没有板级数据（board.json 或工程文件）"
+    if not ctx.board.has_pour_data:
+        return "板级数据里没有铺铜信息"
+    return None
+
+
+def _need_bom_and_placement(ctx: Context) -> str | None:
+    if ctx.bom is None:
+        return "没有 BOM（bom.csv）"
+    if ctx.placement is None:
+        return "没有贴装坐标（placement.csv）"
+    return None
+
+
+def _need_pad_and_silk(ctx: Context) -> str | None:
+    if ctx.board is None:
+        return "没有板级数据（board.json 或工程文件）"
+    if not (ctx.board.has_pad_geometry and ctx.board.has_silk_geometry):
+        return (
+            "工程文件不含焊盘几何与丝印排版（焊盘在封装文档里是局部坐标，"
+            "丝印位置由编辑器自动排版决定），这一项需要 board.json 快照"
+        )
+    return None
+
+
+def _need_gerber(ctx: Context) -> str | None:
+    if ctx.gerber_names is None:
+        return "没有 Gerber 包（gerber.zip）"
+    return None
+
+
+SPECS: tuple[tuple[str, str, Callable[[Context], list[Finding]], Callable[[Context], str | None]], ...] = (
+    ("EPRJ-001", "铺铜定义与填充结果是否对得上", check_pour_filled, _need_pour),
+    ("EPRJ-020", "BOM 与 PCB 器件集合是否一致", check_bom_vs_pcb, _need_bom_and_placement),
+    ("EPRJ-021", "同一行内贴装状态是否一致", check_merged_row, _need_bom_and_placement),
+    ("EPRJ-030", "位号丝印是否压焊盘", check_silk_over_pad, _need_pad_and_silk),
+    ("EPRJ-040", "Gerber 包是否缺层", check_gerber_package, _need_gerber),
+)
+
 _SEVERITY_ORDER = {"error": 0, "warn": 1, "info": 2}
 
 
-def run_checks(ctx: Context, only: frozenset[str] | None = None) -> list[Finding]:
+def run_checks(
+    ctx: Context,
+    only: frozenset[str] | None = None,
+    skips: list[Skip] | None = None,
+) -> list[Finding]:
+    """跑全部检查。
+
+    `skips` 传一个列表进来，缺数据而没跑的检查会以 `Skip` 追加进去。
+    """
     findings: list[Finding] = []
-    for check in CHECKS:
-        for f in check(ctx):
-            if only and f.rule_id not in only:
-                continue
-            findings.append(f)
+    for rule_id, title, func, require in SPECS:
+        if only and rule_id not in only:
+            continue
+        reason = require(ctx)
+        if reason is not None:
+            if skips is not None:
+                skips.append(Skip(rule_id, title, reason))
+            continue
+        findings.extend(func(ctx))
     findings.sort(key=lambda f: (_SEVERITY_ORDER.get(f.severity, 9), f.rule_id))
     return findings
 

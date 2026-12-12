@@ -15,42 +15,44 @@ import sys
 from pathlib import Path
 
 from . import __version__
-from .checks import Context, exit_code_for, run_checks
+from .checks import Context, Skip, exit_code_for, run_checks
 from .model import load_bom, load_board, load_gerber_names, load_placement
 from .report import render_json, render_text
 
 _EXIT_LABEL = {0: "通过", 1: "通过（有告警）", 2: "未通过（有阻断项）"}
 
 
-def _build_context(target: Path) -> tuple[Context, list[str]]:
-    ctx = Context()
-    skipped: list[str] = []
+def _build_context(target: Path) -> Context:
+    """按文件名收集输入。
 
-    board = target / "board.json"
-    if board.exists():
-        ctx.board = load_board(board)
-    else:
-        skipped.append("board.json（跳过 EPRJ-001 / EPRJ-030）")
+    板级数据有两个来源，优先用信息更全的那个：
+    `board.json`（pcb dump 快照，含焊盘与丝印排版）优先，其次目录里的 `*.epro2`
+    （工程文件，能读器件/走线/铺铜，但没有焊盘几何与丝印排版）。
+    """
+    from .native import load_native_board
+
+    ctx = Context()
+
+    board_json = target / "board.json"
+    epro2_files = sorted(target.glob("*.epro2"))
+    if board_json.exists():
+        ctx.board = load_board(board_json)
+    elif epro2_files:
+        ctx.board = load_native_board(epro2_files[0])
 
     bom = target / "bom.csv"
     if bom.exists():
         ctx.bom = load_bom(bom)
-    else:
-        skipped.append("bom.csv（跳过 EPRJ-020 / EPRJ-021）")
 
     placement = target / "placement.csv"
     if placement.exists():
         ctx.placement = load_placement(placement)
-    else:
-        skipped.append("placement.csv（跳过 EPRJ-020 / EPRJ-021）")
 
     gerber = target / "gerber.zip"
     if gerber.exists():
         ctx.gerber_names = load_gerber_names(gerber)
-    else:
-        skipped.append("gerber.zip（跳过 EPRJ-040）")
 
-    return ctx, skipped
+    return ctx
 
 
 def cmd_check(args: argparse.Namespace) -> int:
@@ -59,18 +61,16 @@ def cmd_check(args: argparse.Namespace) -> int:
         print(f"不是目录：{target}", file=sys.stderr)
         return 3
 
-    ctx, skipped = _build_context(target)
-    if skipped and args.format == "text":
-        for note in skipped:
-            print(f"注意：未找到 {note}", file=sys.stderr)
+    ctx = _build_context(target)
+    only = frozenset(s.strip() for s in args.only.split(",") if s.strip()) if args.only else None
 
-    only = frozenset(s.strip() for s in args.only.split(",")) if args.only else None
-    findings = run_checks(ctx, only=only)
+    skips: list[Skip] = []
+    findings = run_checks(ctx, only=only, skips=skips)
 
     if args.format == "json":
-        print(render_json(findings, target, no_redact=args.no_redact))
+        print(render_json(findings, target, no_redact=args.no_redact, skips=skips))
     else:
-        print(render_text(findings, target, no_redact=args.no_redact))
+        print(render_text(findings, target, no_redact=args.no_redact, skips=skips))
     return exit_code_for(findings)
 
 
