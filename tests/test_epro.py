@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import unittest
 import zipfile
@@ -28,7 +29,28 @@ from eprj3_doctor.epro import (  # noqa: E402
     split_documents,
 )
 
-_REAL_SAMPLE = Path(r"E:\deepseek harness\嘉立创\backup_before_pour.epro2")
+
+def _real_sample() -> Path | None:
+    """真实样本路径，只从环境变量 `EPRJ3_DOCTOR_SAMPLE` 取。
+
+    这里原先硬编码了一个本机绝对路径——等于把私人目录结构推到公开仓库里，
+    2026-12-12 审计时发现并改掉。真实工程含作者账号，本来就不入库，
+    所以改成「设了环境变量才跑集成测试」，没设就跳过。
+
+    注意：`TestRealSample` 里的断言是**按模电板子二这块板标定的**（57 文档 /
+    17 器件 / 7 网络 / 71.90 × 50.00 mm）。换成别的板子就会失败，那不代表代码错，
+    只代表标定值对不上。所以设的时候要指向那块板的 `.epro2`：
+
+        EPRJ3_DOCTOR_SAMPLE=<路径>/backup_before_pour.epro2
+    """
+    raw = os.environ.get("EPRJ3_DOCTOR_SAMPLE")
+    if not raw:
+        return None
+    path = Path(raw)
+    return path if path.is_file() else None
+
+
+_REAL_SAMPLE = _real_sample()
 
 
 def line(type_: str, id_: str | None, ticket: int, inner: object) -> str:
@@ -313,7 +335,10 @@ class TestOutlineInRectMode(unittest.TestCase):
         self.assertEqual(view.dropped, ())
 
 
-@unittest.skipUnless(_REAL_SAMPLE.is_file(), "本机没有 .epro2 样本，跳过集成测试")
+@unittest.skipUnless(
+    _REAL_SAMPLE is not None,
+    "未设置 EPRJ3_DOCTOR_SAMPLE（需指向模电板子二的 .epro2），跳过真实样本集成测试",
+)
 class TestRealSample(unittest.TestCase):
     """拿一块真板校准——数字来自 2026-12-12 实测。"""
 
