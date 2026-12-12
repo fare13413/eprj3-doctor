@@ -21,6 +21,7 @@ from eprj3_doctor.board import build_pcb_view  # noqa: E402
 from eprj3_doctor.epro import Project, parse_records, split_documents  # noqa: E402
 from eprj3_doctor.sanitize import (  # noqa: E402
     REASON_DEGENERATE_GEOMETRY,
+    REASON_TOO_SHORT_TRACK,
     REASON_ZOMBIE_POURED,
     sanitize,
 )
@@ -129,6 +130,37 @@ class TestDegenerateGeometry(unittest.TestCase):
         poly = line("POLY", "poly1", 2, {"layerId": 11, "path": [0, 0, "L", 10, 0, 10, 10]})
         clean = sanitize(doc_of(build_pcb_stream(poly)))
         self.assertEqual([t for t, _ in clean.objects.values()].count("POLY"), 1)
+
+
+class TestTooShortTrack(unittest.TestCase):
+    """实体依据：同一块板同一时刻的 `.epro2` 与 `pcb dump` 逐段比对。
+
+    编辑器读数 239 段、文件里 246 段，多出的 7 段全部 < 0.1 mil。
+    所以这条不是猜的，是按编辑器自己的读数立起来的。
+    """
+
+    def test_sub_threshold_line_is_dropped(self):
+        clean = sanitize(doc_of(build_pcb_stream(copper_line(end=(0.05, 0.0)))))
+        self.assertEqual([t for t, _ in clean.objects.values()].count("LINE"), 0)
+        self.assertEqual(clean.dropped[0].reason, REASON_TOO_SHORT_TRACK)
+
+    def test_longest_observed_phantom_is_dropped(self):
+        """实测里被丢的最长一段就是 0.099 mil，它必须被抓住。"""
+        clean = sanitize(doc_of(build_pcb_stream(copper_line(end=(0.0, 0.099)))))
+        self.assertEqual([d.reason for d in clean.dropped], [REASON_TOO_SHORT_TRACK])
+
+    def test_line_above_threshold_is_kept(self):
+        clean = sanitize(doc_of(build_pcb_stream(copper_line(end=(0.2, 0.0)))))
+        self.assertEqual([t for t, _ in clean.objects.values()].count("LINE"), 1)
+        self.assertEqual(clean.dropped, ())
+
+    def test_reason_is_distinct_from_degenerate(self):
+        """零长和「太短」分开记，方便以后按原因分别统计。"""
+        clean = sanitize(
+            doc_of(build_pcb_stream(copper_line(start=(1.0, 1.0), end=(1.0, 1.0)), copper_line(end=(0.05, 0.0))))
+        )
+        reasons = sorted(d.reason for d in clean.dropped)
+        self.assertEqual(reasons, sorted([REASON_DEGENERATE_GEOMETRY, REASON_TOO_SHORT_TRACK]))
 
 
 class TestPcbViewCarriesAudit(unittest.TestCase):
