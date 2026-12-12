@@ -25,6 +25,7 @@ __all__ = [
     "Document",
     "Project",
     "Record",
+    "array_id",
     "read_epro2",
     "parse_records",
     "split_documents",
@@ -46,15 +47,34 @@ def _normalize_id(raw: object) -> str:
 
     有的 id 是裸 uuid 字符串，有的是 JSON 数组文本（如 '["NET","GND"]'）。
     数组文本要规范化后再当键，否则同一对象会因为空格/顺序不同被当成两个。
+
+    2026-12-12 实测：磁盘上写的是**转义后的 JSON 字符串**
+    （`"id":"[\"POURED\",\"1bce831a66002fb0\"]"`），所以走字符串分支。
+    数组形态这里也认，免得别的写入方给出的是纯数组时前后对不上。
     """
     if raw is None:
         return ""
+    if isinstance(raw, (list, tuple)):
+        return json.dumps(list(raw), ensure_ascii=False, separators=(",", ":"))
     if isinstance(raw, str) and raw[:1] == "[":
         try:
             return json.dumps(json.loads(raw), ensure_ascii=False, separators=(",", ":"))
         except json.JSONDecodeError:
             return raw
     return str(raw)
+
+
+def array_id(key: str) -> list[str]:
+    """把数组型 id 拆成字段表。
+
+    `'["POURED","05280d8f9f02b92e"]'` -> `["POURED", "05280d8f9f02b92e"]`；
+    不是数组就返回空表。调用方要自己判断长度，因为各种 id 的字段数不一样。
+    """
+    try:
+        value = json.loads(key)
+    except (json.JSONDecodeError, TypeError):
+        return []
+    return [str(v) for v in value] if isinstance(value, list) else []
 
 
 def parse_records(text: str) -> list[Record]:

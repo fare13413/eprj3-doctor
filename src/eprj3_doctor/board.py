@@ -11,7 +11,8 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 
-from .epro import Document, Project
+from .epro import Project, array_id
+from .sanitize import Dropped, Sanitized, sanitize
 
 __all__ = ["BoardComponent", "BoardTrack", "PcbView", "build_pcb_view"]
 
@@ -57,14 +58,6 @@ def _poly_points(path: object) -> list[tuple[float, float]]:
     return pts
 
 
-def _array_id(key: str) -> list[str]:
-    try:
-        value = json.loads(key)
-    except json.JSONDecodeError:
-        return []
-    return [str(v) for v in value] if isinstance(value, list) else []
-
-
 @dataclass(frozen=True)
 class BoardComponent:
     designator: str
@@ -92,6 +85,7 @@ class PcbView:
     pad_nets: tuple[tuple[str, str, str], ...]
     layer_types: dict[int, str]
     outline_bbox: tuple[float, float, float, float] | None
+    dropped: tuple[Dropped, ...] = ()
 
     @property
     def designators(self) -> frozenset[str]:
@@ -108,11 +102,11 @@ def _device_name(attrs: dict) -> str:
     return ""
 
 
-def _build_layers(doc: Document) -> tuple[dict[int, str], dict[int, int]]:
-    """返回 layerId -> layerType，以及 layerId -> 铜厚层序号（不区分时为空）。"""
+def _build_layers(clean: Sanitized) -> dict[int, str]:
+    """返回 layerId -> layerType。"""
     types: dict[int, str] = {}
-    for key, inner in doc.of_type("LAYER"):
-        parts = _array_id(key)
+    for key, inner in clean.of_type("LAYER"):
+        parts = array_id(key)
         if len(parts) < 2 or not parts[1].isdigit():
             continue
         types[int(parts[1])] = str(inner.get("layerType") or "").upper()
@@ -124,11 +118,13 @@ def build_pcb_view(project: Project) -> PcbView:
     if doc is None:
         raise ValueError("工程里没有 PCB 文档")
 
-    layer_types = _build_layers(doc)
+    # 先剔掉僵尸/退化记录，后面所有统计都基于干净的这份
+    clean = sanitize(doc)
+    layer_types = _build_layers(clean)
 
     # 位号在 ATTR 里，parentId 指回器件
     designators: dict[str, str] = {}
-    for _, attr in doc.of_type("ATTR"):
+    for _, attr in clean.of_type("ATTR"):
         if attr.get("key") == "Designator":
             parent = str(attr.get("parentId") or "")
             value = str(attr.get("value") or "")
@@ -136,7 +132,7 @@ def build_pcb_view(project: Project) -> PcbView:
                 designators[parent] = value
 
     components = []
-    for key, comp in doc.of_type("COMPONENT"):
+    for key, comp in clean.of_type("COMPONENT"):
         attrs = comp.get("attrs") if isinstance(comp.get("attrs"), dict) else {}
         components.append(
             BoardComponent(
@@ -152,14 +148,14 @@ def build_pcb_view(project: Project) -> PcbView:
     components.sort(key=lambda c: (c.designator == "", c.designator))
 
     nets: list[str] = []
-    for key, _ in doc.of_type("NET"):
-        parts = _array_id(key)
+    for key, _ in clean.of_type("NET"):
+        parts = array_id(key)
         if len(parts) >= 2:
             nets.append(parts[1])
     nets = sorted(n for n in set(nets) if n)
 
     tracks = []
-    for _, line in doc.of_type("LINE"):
+    for _, line in clean.of_type("LINE"):
         layer = int(line.get("layerId") or 0)
         if layer_types.get(layer, "") not in _COPPER_LAYER_TYPES:
             continue
@@ -175,8 +171,8 @@ def build_pcb_view(project: Project) -> PcbView:
         )
 
     pad_nets: list[tuple[str, str, str]] = []
-    for key, inner in doc.of_type("PAD_NET"):
-        parts = _array_id(key)
+    for key, inner in clean.of_type("PAD_NET"):
+        parts = array_id(key)
         comp = parts[1] if len(parts) > 1 else ""
         pad = parts[2] if len(parts) > 2 else ""
         pad_nets.append((comp, pad, str(inner.get("padNet") or "")))
@@ -184,14 +180,14 @@ def build_pcb_view(project: Project) -> PcbView:
     # 板框：OUTLINE 层上的 LINE 与 POLY 一起取包围盒
     xs: list[float] = []
     ys: list[float] = []
-    for _, line in doc.of_type("LINE"):
+    for _, line in clean.of_type("LINE"):
         layer = int(line.get("layerId") or 0)
         if layer_types.get(layer, "") != "OUTLINE":
             continue
         for kx, ky in (("startX", "startY"), ("endX", "endY")):
             xs.append(float(line.get(kx) or 0))
             ys.append(float(line.get(ky) or 0))
-    for _, poly in doc.of_type("POLY"):
+    for _, poly in clean.of_type("POLY"):
         layer = int(poly.get("layerId") or 0)
         if layer_types.get(layer, "") != "OUTLINE":
             continue
@@ -207,4 +203,5 @@ def build_pcb_view(project: Project) -> PcbView:
         pad_nets=tuple(pad_nets),
         layer_types=layer_types,
         outline_bbox=outline,
+        dropped=clean.dropped,
     )

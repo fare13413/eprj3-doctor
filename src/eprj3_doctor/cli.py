@@ -74,6 +74,13 @@ def cmd_check(args: argparse.Namespace) -> int:
     return exit_code_for(findings)
 
 
+def _dropped_by_reason(view) -> dict[str, int]:
+    out: dict[str, int] = {}
+    for item in view.dropped:
+        out[item.reason] = out.get(item.reason, 0) + 1
+    return out
+
+
 def cmd_inspect(args: argparse.Namespace) -> int:
     """读一个 .epro2 工程，打印板级事实。只读，不做判断。"""
     from .board import build_pcb_view
@@ -113,6 +120,10 @@ def cmd_inspect(args: argparse.Namespace) -> int:
                 "padNetCount": len(view.pad_nets),
                 "outlineMil": view.outline_bbox,
             },
+            "sanitized": {
+                "droppedCount": len(view.dropped),
+                "byReason": _dropped_by_reason(view),
+            },
         }
         print(_json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
@@ -128,6 +139,9 @@ def cmd_inspect(args: argparse.Namespace) -> int:
     print()
     print(f"网络 {len(view.nets)} 个：{', '.join(view.nets[:10])}{' …' if len(view.nets) > 10 else ''}")
     print(f"铜层走线 {len(view.tracks)} 段；PAD_NET 关联 {len(view.pad_nets)} 条")
+    if view.dropped:
+        detail = "、".join(f"{reason.split('：')[0]} {n} 条" for reason, n in _dropped_by_reason(view).items())
+        print(f"剔除 {len(view.dropped)} 条不该算数的记录：{detail}")
     if view.outline_bbox:
         x0, y0, x1, y1 = view.outline_bbox
         w, h = x1 - x0, y1 - y0
