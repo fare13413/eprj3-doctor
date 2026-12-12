@@ -37,13 +37,20 @@
 
 **没有实现的规则，以及为什么**（这条比实现了什么更重要）：
 
-* 「首尾不重合的闭合区域一律丢弃」：查无依据，而且官方
-  `cn/pcb/shape.md` 写的是反过来的——「单多边形为首尾重合的一条不间断的线
-  所描述的区域。如果首尾不重合需要将其自动重合。」要闭合，不要丢。
-  实测 13 个文件里未闭合的 `POLY` / `REGION` / `POUR` 也是 0 例。
-* 「起点终点重合的圆弧丢弃」：同样查无依据；而且 13 个文件里 PCB 文档一条
-  `ARC` 都没有（`ARC` 只出现在 `SYMBOL` 文档里，是原理图圆弧，字段完全不同）。
+* 「首尾不重合的闭合区域一律丢弃」：**两份官方文档说法相反**，先不做。
+  v3 规范 `cn/pcb/shape.md`：「单多边形为首尾重合的一条不间断的线所描述的区域。
+  如果首尾不重合需要将其自动重合。」——要闭合，不丢。
+  而 V4 的 `FORMATLOG`（2026-12-04 条）：「要求闭合的图元（`POUR` / `REGION` /
+  `TEARDROP` / …）`path` 首尾相距超过约 `0.1` mil 或形状无法闭合时，整条丢弃。」
+  本机 13 个真实工程里未闭合的 `POLY` / `REGION` / `POUR` 是 0 例，
+  没有样本能判定该按哪一份走，所以先不动——宁可少扔，不可错扔。
+* 「起点终点重合的圆弧丢弃」：13 个文件里 PCB 文档一条 `ARC` 都没有
+  （`ARC` 只出现在 `SYMBOL` 文档里，是原理图圆弧，字段完全不同），无样本可依。
 * 「空文本丢弃」：实测 0 例。
+
+**几何退化的判定走 `geometry.py`**：路径有五种写法（含 `["R",…]` 与
+`["CIRCLE",…]` 两个独立模式），早先这里「坐标数 ÷ 2」的算法会把一条合法的
+`CIRCLE` 折线误判成顶点不足而删掉，官方示例工程里就有现成的反例。
 """
 
 from __future__ import annotations
@@ -51,6 +58,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from .epro import Document, array_id
+from .geometry import path_is_degenerate
 
 __all__ = [
     "Dropped",
@@ -101,19 +109,6 @@ class Sanitized:
         for item in self.dropped:
             out[item.reason] = out.get(item.reason, 0) + 1
         return out
-
-
-def _path_point_count(path: object) -> int:
-    """数扁平路径里的坐标点个数（`[x0,y0,"L",x1,y1,…]`）。"""
-    if not isinstance(path, list):
-        return 0
-    numbers = 0
-    for value in path:
-        if isinstance(value, bool):
-            continue
-        if isinstance(value, (int, float)):
-            numbers += 1
-    return numbers // 2
 
 
 def _line_geometry(inner: dict) -> tuple[float, float] | None:
@@ -185,7 +180,7 @@ def sanitize(doc: Document) -> Sanitized:
         if typ == "LINE" and _line_is_too_short(inner):
             dropped.append(Dropped(key, typ, REASON_TOO_SHORT_TRACK))
             continue
-        if typ in _PATH_TYPES and _path_point_count(inner.get("path")) < 3:
+        if typ in _PATH_TYPES and path_is_degenerate(inner.get("path")):
             dropped.append(Dropped(key, typ, REASON_DEGENERATE_GEOMETRY))
             continue
 

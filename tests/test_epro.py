@@ -4,8 +4,10 @@
 * 合成数据测试——完全可控，覆盖 LWW、平票、墓碑、坏行、板框解析这些规则；
 * 真实样本测试——本机有 `.epro2` 就跑，没有就跳过（样本含作者账号，不入库）。
 
-关于平票规则：官方 formatlog 特别注明「老 2.0 文档写的『小者保留』与实现相反」，
-实际是 **client 字典序大者胜**。这条最容易写反，所以单独测。
+关于平票规则：V3 规范写的是「client 小者保留」，而 V4 的 FORMATLOG 明说
+「老 2.0 文档『小者保留』的写法与实现相反，不可照抄」，实际是 **client 字典序大者胜**。
+这条最容易写反，所以单独测。注意本机 942 个真实文档里平票 0 例——
+这一条只能靠官方文档立住，测试只能保证「实现跟文档一致」。
 """
 
 from __future__ import annotations
@@ -93,25 +95,86 @@ class TestReplay(unittest.TestCase):
         self.assertEqual(live["c1"][1], {"x": 2})
 
     def test_tie_broken_by_client_lexicographically_greater(self):
-        """平票时 client 字典序大者胜——官方注明与老文档写的相反。"""
+        """平票时 client 字典序大者胜——官方注明与老文档写的相反。
+
+        要真的测到这条，两个 DOCHEAD 必须是**同一份文档**（docType + uuid 相同），
+        记录才会被合到一起判优；uuid 不同就是两份文档，各判各的。
+        """
+        for order in (("aaa", "zzz"), ("zzz", "aaa")):
+            with self.subTest(order=order):
+                text = "\n".join(
+                    [
+                        dochead("PCB", "same-uuid", client=order[0]),
+                        line("COMPONENT", "c1", 10, {"from": order[0]}),
+                        dochead("PCB", "same-uuid", client=order[1]),
+                        line("COMPONENT", "c1", 10, {"from": order[1]}),
+                    ]
+                )
+                docs = split_documents(parse_records(text))
+                self.assertEqual(len(docs), 1)
+                # zzz > aaa，所以不管谁先写，留下的都是 zzz 那条
+                self.assertEqual(docs[0].replay()["c1"][1], {"from": "zzz"})
+
+    def test_ticket_beats_client(self):
+        """ticket 优先于 client：client 大的 ticket 小，也得让位。"""
         text = "\n".join(
             [
-                dochead("PCB", "u", client="aaa"),
-                line("COMPONENT", "c1", 10, {"from": "aaa"}),
-                dochead("PCB", "u2", client="zzz"),
-                line("COMPONENT", "c1", 10, {"from": "zzz"}),
+                dochead("PCB", "same-uuid", client="zzz"),
+                line("COMPONENT", "c1", 10, {"from": "zzz-t10"}),
+                dochead("PCB", "same-uuid", client="aaa"),
+                line("COMPONENT", "c1", 20, {"from": "aaa-t20"}),
             ]
         )
         docs = split_documents(parse_records(text))
-        # 同名 id 在不同文档里，各自重放；这里验证单文档内的字典序规则：
-        inner_a = split_documents(parse_records("\n".join([
-            dochead("PCB", "u", client="aaa"), line("COMPONENT", "c1", 10, {"a": 1}),
-            line("COMPONENT", "c1", 10, {"a": 2}),
-        ])))[0].replay()
-        # 同一 client 平票，后写的应当胜出（>= 比较）
-        self.assertEqual(inner_a["c1"][1], {"a": 2})
-        # 跨文档是两个独立文档，不互相覆盖
-        self.assertEqual(len(docs), 2)
+        self.assertEqual(docs[0].replay()["c1"][1], {"from": "aaa-t20"})
+
+    def test_same_client_same_ticket_last_wins(self):
+        """同一终端连写两条平票记录，以最后一条为准（日志只追加）。"""
+        live = replay_of(
+            build_pcb_stream(
+                line("COMPONENT", "c1", 10, {"a": 1}),
+                line("COMPONENT", "c1", 10, {"a": 2}),
+            )
+        )
+        self.assertEqual(live["c1"][1], {"a": 2})
+
+    def test_records_carry_their_own_client(self):
+        """平票判优要用记录级 client，所以要能区分两个 DOCHEAD。"""
+        text = "\n".join(
+            [
+                dochead("PCB", "same-uuid", client="aaa"),
+                line("COMPONENT", "c1", 1, {"a": 1}),
+                dochead("PCB", "same-uuid", client="zzz"),
+                line("COMPONENT", "c2", 1, {"a": 2}),
+            ]
+        )
+        docs = split_documents(parse_records(text))
+        self.assertEqual(len(docs), 1)
+        self.assertEqual({r.client for r in docs[0].records}, {"aaa", "zzz"})
+
+    def test_distinct_uuids_are_not_merged(self):
+        """uuid 不同的文档各自重放，不互相覆盖。"""
+        text = "\n".join(
+            [
+                dochead("PCB", "u1", client="aaa"),
+                line("COMPONENT", "c1", 10, {"a": 1}),
+                dochead("PCB", "u2", client="zzz"),
+                line("COMPONENT", "c1", 10, {"a": 2}),
+            ]
+        )
+        self.assertEqual(len(split_documents(parse_records(text))), 2)
+
+    def test_empty_uuid_documents_are_not_merged(self):
+        """uuid 为空时不能合并，否则一批匿名文档会被并成一份。"""
+        text = "\n".join(
+            [
+                dochead("PCB", ""),
+                line("COMPONENT", "c1", 1, {"a": 1}),
+                dochead("PCB", ""),
+                line("COMPONENT", "c2", 1, {"a": 2}),
+            ]
+        )
+        self.assertEqual(len(split_documents(parse_records(text))), 2)
 
     def test_empty_inner_is_a_tombstone(self):
         live = replay_of(
@@ -132,14 +195,37 @@ class TestReplay(unittest.TestCase):
         )
         self.assertEqual(live["c1"][1], {"x": 9})
 
-    def test_delete_doc_removes_document(self):
+    def test_delete_doc_removes_every_record(self):
+        """文档级删除要让整篇文档的图元一起消失，不是只删一条。"""
+        live = replay_of(
+            build_pcb_stream(
+                line("COMPONENT", "c1", 10, {"x": 1}),
+                line("NET", '["NET","GND"]', 11, {}),
+                line("DELETE_DOC", "doc", 20, {"isDelete": True}),
+            )
+        )
+        self.assertEqual(live, {})
+
+    def test_delete_doc_empty_payload_does_not_delete(self):
+        """官方提醒：`DELETE_DOC` 载荷发空串会被判成未删除，文档会「复活」。"""
+        live = replay_of(
+            build_pcb_stream(
+                line("COMPONENT", "c1", 10, {"x": 1}),
+                line("DELETE_DOC", "doc", 20, None),
+            )
+        )
+        self.assertIn("c1", live)
+
+    def test_delete_doc_undone_by_later_ticket(self):
+        """撤销删除：后一条 isDelete=false 的标记应当把文档留活。"""
         live = replay_of(
             build_pcb_stream(
                 line("COMPONENT", "c1", 10, {"x": 1}),
                 line("DELETE_DOC", "doc", 20, {"isDelete": True}),
+                line("DELETE_DOC", "doc", 30, {"isDelete": False}),
             )
         )
-        self.assertNotIn("__doc__", live)
+        self.assertIn("c1", live)
 
 
 class TestPcbView(unittest.TestCase):
@@ -187,6 +273,44 @@ class TestPcbView(unittest.TestCase):
 
     def test_pad_nets(self):
         self.assertEqual(self.view.pad_nets, (("comp-1", "2", "VCC"),))
+
+
+class TestOutlineInRectMode(unittest.TestCase):
+    """矩形模式的板框要能算出包围盒（官方示例工程就是这个形状）。"""
+
+    @staticmethod
+    def view_of(*body: str):
+        from eprj3_doctor.epro import Project
+
+        docs = split_documents(parse_records("\n".join(build_pcb_stream(*body))))
+        return build_pcb_view(Project(title="t", editor_version="", documents=docs))
+
+    def test_rect_poly_on_outline_layer(self):
+        view = self.view_of(
+            line("LAYER", '["LAYER",11]', 1, {"layerType": "OUTLINE"}),
+            line("POLY", "p1", 1, {"layerId": 11, "path": ["R", 0, 940, 1475, 940, 0, 0]}),
+        )
+        self.assertEqual(view.outline_bbox, (0.0, 0.0, 1475.0, 940.0))
+
+    def test_polytype_board_outline_without_layer(self):
+        """`polyType` 也是板框判据——只看层号会漏掉这种写法。"""
+        view = self.view_of(
+            line("LAYER", '["LAYER",11]', 1, {"layerType": "OUTLINE"}),
+            line(
+                "POLY",
+                "p1",
+                1,
+                {"layerId": 11, "polyType": "BOARD_OUTLINE", "path": ["R", 0, 10, 100, 20, 0, 0]},
+            ),
+        )
+        self.assertEqual(view.outline_bbox, (0.0, -10.0, 100.0, 10.0))
+
+    def test_rect_outline_is_not_dropped_as_degenerate(self):
+        view = self.view_of(
+            line("LAYER", '["LAYER",11]', 1, {"layerType": "OUTLINE"}),
+            line("POLY", "p1", 1, {"layerId": 11, "path": ["R", 0, 940, 1475, 940, 0, 0]}),
+        )
+        self.assertEqual(view.dropped, ())
 
 
 @unittest.skipUnless(_REAL_SAMPLE.is_file(), "本机没有 .epro2 样本，跳过集成测试")

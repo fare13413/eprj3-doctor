@@ -2,10 +2,12 @@
 
 用法：
     python -m eprj3_doctor check <目录> [--format text|json] [--only EPRJ-020,...] [--no-redact]
+    python -m eprj3_doctor inspect <.eprj3 文件夹 | .epro2 归档> [--format text|json]
 
 目录里按文件名自动识别四种输入：
     board.json / bom.csv / placement.csv / gerber.zip
-缺哪个就跳过依赖它的检查，并在结果里说明跳过了什么。
+板级数据还可以放一个 `*.eprj3` 工程文件夹或 `*.epro2` 归档，直接读工程本身，
+不必先导 board.json。缺哪个就跳过依赖它的检查，并在结果里说明跳过了什么。
 """
 
 from __future__ import annotations
@@ -22,21 +24,39 @@ from .report import render_json, render_text
 _EXIT_LABEL = {0: "通过", 1: "通过（有告警）", 2: "未通过（有阻断项）"}
 
 
+def _looks_like_eprj3(path: Path) -> bool:
+    """是不是一个 `.eprj3` 工程目录。
+
+    两种都认：目录名以 `.eprj3` 结尾，或者目录里直接放着 `*.eprj3` 索引文件。
+    后者是为了官方示例那种「文件夹名没带后缀」的情况——照规范它该带，
+    但把下载下来的示例目录拖进检查目录时，不该因为少个后缀就什么都不读。
+    """
+    if not path.is_dir():
+        return False
+    if path.suffix.lower() == ".eprj3":
+        return True
+    return next(iter(path.glob("*.eprj3")), None) is not None
+
+
 def _build_context(target: Path) -> Context:
     """按文件名收集输入。
 
-    板级数据有两个来源，优先用信息更全的那个：
-    `board.json`（pcb dump 快照，含焊盘与丝印排版）优先，其次目录里的 `*.epro2`
-    （工程文件，能读器件/走线/铺铜，但没有焊盘几何与丝印排版）。
+    板级数据有三个来源，优先用信息更全的那个：
+    `board.json`（pcb dump 快照，含焊盘与丝印排版）优先；
+    其次目录里的 `*.eprj3` 工程文件夹（原生格式，每个文档一份纯文本，便于 diff）；
+    最后 `*.epro2` 归档（同样能读器件/走线/铺铜，但焊盘几何与丝印排版都没有）。
     """
     from .native import load_native_board
 
     ctx = Context()
 
     board_json = target / "board.json"
+    eprj3_dirs = sorted(p for p in target.iterdir() if _looks_like_eprj3(p))
     epro2_files = sorted(target.glob("*.epro2"))
     if board_json.exists():
         ctx.board = load_board(board_json)
+    elif eprj3_dirs:
+        ctx.board = load_native_board(eprj3_dirs[0])
     elif epro2_files:
         ctx.board = load_native_board(epro2_files[0])
 
@@ -82,23 +102,27 @@ def _dropped_by_reason(view) -> dict[str, int]:
 
 
 def cmd_inspect(args: argparse.Namespace) -> int:
-    """读一个 .epro2 工程，打印板级事实。只读，不做判断。"""
+    """读一个 `.epro2` 归档或 `.eprj3` 工程文件夹，打印板级事实。只读，不做判断。"""
     from .board import build_pcb_view
-    from .epro import read_epro2
+    from .epro import open_project
 
     path = Path(args.file)
-    if not path.is_file():
-        print(f"不是文件：{path}", file=sys.stderr)
+    if not path.exists():
+        print(f"不存在：{path}", file=sys.stderr)
         return 3
-
-    project = read_epro2(path)
+    try:
+        project = open_project(path)
+    except (ValueError, OSError) as exc:
+        print(f"读不出来：{exc}", file=sys.stderr)
+        return 3
     view = build_pcb_view(project)
+    label = path.name + ("/" if path.is_dir() else "")
 
     if args.format == "json":
         import json as _json
 
         payload = {
-            "file": path.name,
+            "file": label,
             "title": project.title,
             "editorVersion": project.editor_version,
             "documents": len(project.documents),
@@ -128,8 +152,8 @@ def cmd_inspect(args: argparse.Namespace) -> int:
         print(_json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
 
-    print(f"工程：{project.title}（编辑器 {project.editor_version}）")
-    print(f"文件：{path.name}    文档数：{len(project.documents)}")
+    print(f"工程：{project.title}（编辑器 {project.editor_version or '未记录'}）")
+    print(f"输入：{label}    文档数：{len(project.documents)}")
     print()
     print(f"器件 {len(view.components)} 个：")
     for c in view.components[: args.show]:
@@ -157,20 +181,23 @@ def cmd_inspect(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="eprj3-doctor",
-        description="嘉立创EDA 工程离线体检工具（当前支持导出快照输入）",
+        description="嘉立创EDA 工程离线体检工具（直接读 .eprj3 / .epro2，也能读导出快照）",
     )
     p.add_argument("--version", action="version", version=f"eprj3-doctor {__version__}")
     sub = p.add_subparsers(dest="command", required=True)
 
-    c = sub.add_parser("check", help="对一个导出快照目录跑全部检查")
-    c.add_argument("target", help="含 board.json / bom.csv / placement.csv / gerber.zip 的目录")
+    c = sub.add_parser("check", help="对一个目录跑全部检查")
+    c.add_argument(
+        "target",
+        help="含 board.json / bom.csv / placement.csv / gerber.zip 或 *.eprj3 / *.epro2 的目录",
+    )
     c.add_argument("--format", choices=("text", "json"), default="text")
     c.add_argument("--only", default="", help="只跑这些规则，逗号分隔，如 EPRJ-020,EPRJ-021")
     c.add_argument("--no-redact", action="store_true", help="输出原始路径（默认打码）")
     c.set_defaults(func=cmd_check)
 
-    i = sub.add_parser("inspect", help="读一个 .epro2 工程，打印板级事实（只读）")
-    i.add_argument("file", help=".epro2 工程归档路径")
+    i = sub.add_parser("inspect", help="读一个工程，打印板级事实（只读）")
+    i.add_argument("file", help=".eprj3 工程文件夹，或 .epro2 归档")
     i.add_argument("--format", choices=("text", "json"), default="text")
     i.add_argument("--show", type=int, default=10, help="文本模式下列出前几个器件")
     i.set_defaults(func=cmd_inspect)

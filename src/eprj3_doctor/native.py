@@ -1,4 +1,4 @@
-"""从工程文件本身（`.epro2` / 将来的 `.eprj3`）构造板级模型。
+"""从工程文件本身（`.epro2` / `.eprj3`）构造板级模型。
 
 为什么要单独一层：六项检查吃的是 `BoardSnapshot`，而 `BoardSnapshot` 原先只能
 从 `pcb dump` 快照来。这层把工程文件也翻译成同一个模型，检查代码一行不用改。
@@ -29,7 +29,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from .board import build_pcb_view
-from .epro import Project, array_id, read_epro2
+from .epro import Project, array_id, open_project
 from .model import BoardSnapshot, Component, Pour, Track
 from .sanitize import sanitize
 
@@ -107,5 +107,5 @@ def board_from_project(project: Project) -> BoardSnapshot:
 
 
 def load_native_board(path: Path) -> BoardSnapshot:
-    """从一份工程文件构造板级模型。目前支持 `.epro2`。"""
-    return board_from_project(read_epro2(path))
+    """从一份工程（`.epro2` 归档或 `.eprj3` 文件夹）构造板级模型。"""
+    return board_from_project(open_project(path))
